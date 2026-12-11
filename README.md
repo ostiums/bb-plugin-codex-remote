@@ -7,7 +7,7 @@ Pair Codex sessions launched by BB with OpenAI's native Remote Control. This rel
 Find **Codex Remote Control** in the BB Community marketplace, or install the tagged release directly.
 
 ```sh
-bb plugin install 'git:https://github.com/ostiums/bb-plugin-codex-remote.git@v0.2.4'
+bb plugin install 'git:https://github.com/ostiums/bb-plugin-codex-remote.git@v0.2.5'
 ```
 
 ## Turn on Remote Control
@@ -17,6 +17,8 @@ bb plugin install 'git:https://github.com/ostiums/bb-plugin-codex-remote.git@v0.
 3. For an existing BB chat, send its next message in BB to connect it to the shared App Server. Compatible new chats join at launch. On your iPhone, choose the paired machine and open the chats you want to continue. More than one chat can run at a time.
 
 The shared App Server keeps each chat's working folder, context, and permissions. Chats with a different process environment, a different BB skill set, or custom launch arguments such as Account Pooler keep their dedicated process. The shared Codex host can also show Codex sessions saved outside BB for the same account.
+
+A BB-managed shared App Server starts with BB thread credentials removed. An existing Codex daemon uses its own launch environment. When starting that daemon from a BB shell, unset `BB_THREAD_TOKEN` for the launch. BB CLI calls made without a thread credential are recorded as ordinary CLI calls.
 
 If you change a chat's working folder or permissions while another client holds it open, Codex may keep the previous settings. The plugin turns off the shared remote connection if it detects that conflict. Close the other client and reopen the chat.
 
