@@ -4,7 +4,7 @@ If you already run a local Codex daemon, enable **Use the existing local Codex d
 
 ## Requirements
 
-You need BB 0.52.x, Codex CLI 0.174 or later, Node.js on the Unix execution machine, and a ChatGPT account with Codex Remote Control available.
+You need BB 0.52 or later, Codex CLI 0.174 or later, Node.js on the Unix execution machine, and a ChatGPT account with Codex Remote Control available.
 
 ## Known limitations
 

@@ -1,6 +1,6 @@
 # Codex Remote Control for BB
 
-Pair Codex sessions launched by BB with OpenAI's native Remote Control. This release targets BB 0.52.x and Codex CLI 0.174 or newer on a Unix execution machine with Node and Codex on PATH.
+Pair Codex sessions launched by BB with OpenAI's native Remote Control. Use BB 0.52 or later and Codex CLI 0.174 or later on a Unix execution machine with Node and Codex on PATH.
 
 ## Install
 
