@@ -1,0 +1,52 @@
+{
+  "name": "bb-plugin-codex-remote",
+  "version": "0.2.4",
+  "type": "module",
+  "keywords": [
+    "bb-plugin",
+    "codex",
+    "remote-control",
+    "iphone"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ostiums/bb-plugin-codex-remote.git"
+  },
+  "engines": {
+    "bb": ">=0.52.0 <0.53.0",
+    "bbPluginSdk": ">=0.6.255"
+  },
+  "bb": {
+    "name": "Codex Remote Control",
+    "description": "Continue compatible BB Codex chats on your iPhone with native Codex Remote Control.",
+    "branding": {
+      "icon": "Smartphone"
+    },
+    "server": "./server.ts",
+    "host": "./host.ts",
+    "app": "./app.tsx"
+  },
+  "bbMarketplace": {
+    "category": "cloud-and-remote",
+    "screenshots": ["./screenshots/settings.png"]
+  },
+  "dependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
+    "ws": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/ws": "^8.18.2",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "^5.8.0"
+  },
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs"
+  }
+}
