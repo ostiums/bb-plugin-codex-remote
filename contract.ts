@@ -38,7 +38,16 @@ const gatewayEndpoint = z.object({
 
 const launcher = z.object({ launcher: z.string() });
 
+export const recoveryFlag = "--fork-if-busy";
+export function writerId(message: string) {
+  return /^thread (\S+) already has (?:an active writer|a live local writer)$/.exec(message)?.[1];
+}
+
 export const hostContract = defineRpcContract({
+  approveRecovery: {
+    input: z.object({ threadId: z.string().min(1), sourceId: z.uuid(), token: z.uuid() }),
+    output: z.null(),
+  },
   launcher: { input: z.null(), output: z.string() },
   control: { input: z.object({ token: z.uuid(), action: controlAction }), output: reply },
   sharedEndpoint: { input: z.object({ remote: z.boolean() }), output: launcher.extend(gatewayEndpoint.shape) },
@@ -60,6 +69,15 @@ const threadState = z.discriminatedUnion("kind", [
 ]).and(z.object({ shared: z.boolean().optional(), route: sharedRoute.optional(), singleActive: z.boolean().optional() }));
 
 export const rpc = defineRpcContract({
+  writerConflict: {
+    input: threadInput.extend({ revision: z.number() }),
+    output: z.object({ turnRequestId: z.string() }).nullable(),
+    experimental_retryable: true,
+  },
+  recover: {
+    input: threadInput.extend({ turnRequestId: z.string().min(1) }),
+    output: z.enum(["sent", "queued"]),
+  },
   status: { input: threadInput, output: threadState },
   change: {
     input: threadInput.extend({ action: z.enum(["enable", "off"]) }),

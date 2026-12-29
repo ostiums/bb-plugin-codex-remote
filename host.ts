@@ -1,13 +1,15 @@
 import { mkdir, lstat, realpath } from "node:fs/promises";
 import { createConnection, type Socket } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { experimental_defineHostEntry, type ExperimentalHostRpcContext } from "@get-bb/plugin-sdk/host";
 import { z } from "zod";
-import { existingDedicatedLaunchFlag, existingLaunchFlag, hostContract, launchFlag, reply, sharedLaunchFlag } from "./contract.js";
+import { existingDedicatedLaunchFlag, existingLaunchFlag, hostContract, launchFlag, recoveryFlag, reply, sharedLaunchFlag } from "./contract.js";
 import { launch } from "./launcher.js";
 import { connectShared, runDedicated } from "./shared-client.js";
 import { readExistingStatus, runSharedDaemon, sharedDaemonFlag, startSharedServer, type GatewaySource } from "./shared-host.js";
 
+const approvals = new Map<string, z.infer<typeof hostContract.approveRecovery.input>>();
 const pairings = new Map<string, Socket>();
 type Gateway = ReturnType<typeof startSharedServer>;
 const gateways = new Map<GatewaySource, Gateway>();
@@ -45,6 +47,14 @@ async function socketPath(token: string) {
   return `${await privateSocketDirectory()}/${token}.sock`;
 }
 
+async function claimRecovery(token: string, threadId: string) {
+  for (let i = 0; i < 20 && !approvals.has(token); i++) await delay(50);
+  const approval = approvals.get(token);
+  if (!approval || approval.threadId !== threadId) return;
+  approvals.delete(token);
+  return approval.sourceId;
+}
+
 async function ensureGateway(source: GatewaySource, context: ExperimentalHostRpcContext) {
   let gateway = gateways.get(source);
   if (!gateway) {
@@ -57,7 +67,7 @@ async function ensureGateway(source: GatewaySource, context: ExperimentalHostRpc
     const starting = sharedSocketDirectory()
       .then((directory) => {
         context.lifecycle.signal.throwIfAborted();
-        return startSharedServer(directory, release, source);
+        return startSharedServer(directory, release, source, claimRecovery);
       })
       .catch((error: unknown) => {
         release();
@@ -83,6 +93,11 @@ export default experimental_defineHostEntry({
     }));
   },
   handlers: {
+    async approveRecovery(approval) {
+      approvals.set(approval.token, approval);
+      setTimeout(() => approvals.delete(approval.token), 30_000).unref();
+      return null;
+    },
     async existingEndpoint(_, context) {
       const launcher = fileURLToPath(import.meta.url);
       try {
@@ -217,7 +232,13 @@ const launchMode = process.argv[2];
 if (launchMode === sharedLaunchFlag || launchMode === existingLaunchFlag || launchMode === existingDedicatedLaunchFlag) {
   try {
     if (launchMode === existingDedicatedLaunchFlag) await runDedicated(process.argv.slice(3), undefined, true);
-    else await connectShared(z.string().parse(process.argv[3]), z.string().parse(process.argv[4]), process.argv.slice(5), launchMode === existingLaunchFlag);
+    else {
+      const args = process.argv.slice(5);
+      const recoveryToken = args[0] === recoveryFlag ? z.uuid().parse(args.splice(0, 2)[1]) : undefined;
+      await connectShared(z.string().parse(process.argv[3]), z.string().parse(process.argv[4]), args, {
+        existing: launchMode === existingLaunchFlag, recoveryToken,
+      });
+    }
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : "Codex launch failed."}\n`);
     process.exitCode = 1;

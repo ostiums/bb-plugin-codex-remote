@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { z } from "zod";
 import {
   cliCommand,
   defineCli,
@@ -7,7 +8,7 @@ import {
   type PluginCliContext,
   type PluginRpcResult,
 } from "@get-bb/plugin-sdk";
-import { disableAutomaticRemoteControl, existingDedicatedLaunchFlag, existingLaunchFlag, hostContract, launchFlag, rpc, selection, sharedLaunchFlag } from "./contract.js";
+import { disableAutomaticRemoteControl, existingDedicatedLaunchFlag, existingLaunchFlag, hostContract, launchFlag, recoveryFlag, rpc, selection, sharedLaunchFlag, writerId } from "./contract.js";
 
 const command = "codex-remote";
 const description = "Manage native Codex Remote Control for a selected BB thread.";
@@ -39,6 +40,7 @@ export default function activate(bb: BbPluginApi) {
     },
   });
   const changing = new Set<string>();
+  const recovering = new Map<string, { token: string; launches: number }>();
   const reads = new Map<string, Promise<State>>();
   const sharedHosts = new Set<string>();
   const existingHosts = new Set<string>();
@@ -48,6 +50,13 @@ export default function activate(bb: BbPluginApi) {
   const remotePrefix = "shared-remote:";
   const remoteKey = (hostId: string) => remotePrefix + hostId;
   const sharedKey = (hostId: string) => `shared-launch:${hostId}`;
+
+  function recoveryArgs(threadId: string) {
+    const attempt = recovering.get(threadId);
+    if (!attempt) return [];
+    attempt.launches++;
+    return [recoveryFlag, attempt.token];
+  }
 
   async function usesSharedServer(hostId: string) {
     const config = await settings.get();
@@ -130,7 +139,7 @@ export default function activate(bb: BbPluginApi) {
         if (!endpoint) return [{ name: disableAutomaticRemoteControl, value: "1", reason: "Keep Remote Control on the existing Codex daemon" }];
         const { launcher, gateway } = endpoint;
         return launchWith(gateway
-          ? [launcher, existingLaunchFlag, gateway.path, gateway.fingerprint]
+          ? [launcher, existingLaunchFlag, gateway.path, gateway.fingerprint, ...recoveryArgs(threadId)]
           : [launcher, existingDedicatedLaunchFlag]);
       });
     }
@@ -142,7 +151,7 @@ export default function activate(bb: BbPluginApi) {
         const remote = (await bb.storage.kv.get(remoteKey(hostId))) === true;
         const endpoint = await host.call("sharedEndpoint", { remote }, { hostId, timeoutMs: 3500 });
         if (!(await usesSharedServer(hostId))) return [];
-        return launchWith([endpoint.launcher, sharedLaunchFlag, endpoint.path, endpoint.fingerprint]);
+        return launchWith([endpoint.launcher, sharedLaunchFlag, endpoint.path, endpoint.fingerprint, ...recoveryArgs(threadId)]);
       });
     }
     const binding = await getBinding(hostId);
@@ -332,7 +341,50 @@ export default function activate(bb: BbPluginApi) {
     }
   }
 
+  async function writerConflict(threadId: string, signal?: AbortSignal) {
+    const { thread, hostId } = await target(threadId, signal);
+    const failed = thread.failedTurn;
+    if (thread.status !== "error" || thread.archivedAt !== null || !failed || failed.inputAccepted || failed.retryQueued) return null;
+    const [rejection] = await bb.sdk.threads.events.list({
+      threadId, types: ["client/turn/rejected"], order: "desc", limit: 1, signal,
+    });
+    if (rejection?.type !== "client/turn/rejected" || rejection.data.requestId !== failed.turnRequestId ||
+      rejection.data.reason !== "command_failed") return null;
+    const source = z.uuid().safeParse(writerId(rejection.data.message));
+    if (!source.success || await usesCustomLauncher(thread.projectId)) return null;
+    if (!(await settings.get()).useExistingCodexServer && !(await usesSharedServer(hostId))) return null;
+    return { hostId, sourceId: source.data, turnRequestId: failed.turnRequestId };
+  }
+
+  async function recover(threadId: string, expected: string | undefined, signal?: AbortSignal) {
+    const conflict = await writerConflict(threadId, signal);
+    if (!conflict || (expected && conflict.turnRequestId !== expected) || recovering.has(threadId)) {
+      throw new RpcRefusal({ code: "conflict", message: "This message is no longer waiting for writer recovery." });
+    }
+    signal?.throwIfAborted();
+    const attempt = { token: randomUUID(), launches: 0 };
+    recovering.set(threadId, attempt);
+    let delivery;
+    try {
+      ({ delivery } = await bb.sdk.threads.retry({ threadId, turnRequestId: conflict.turnRequestId }));
+    } finally {
+      recovering.delete(threadId);
+    }
+    if (delivery === "sent" && attempt.launches === 1) {
+      await host.call("approveRecovery", { threadId, token: attempt.token, sourceId: conflict.sourceId },
+        { hostId: conflict.hostId, timeoutMs: 3000 }).catch(() => {
+        bb.log.warn("Could not authorize a Codex copy. BB will retry the original session only.");
+      });
+    }
+    return delivery;
+  }
+
   bb.rpc.register(rpc, {
+    writerConflict: async ({ threadId }, { experimental_signal }) => {
+      const conflict = await writerConflict(threadId, experimental_signal);
+      return conflict && { turnRequestId: conflict.turnRequestId };
+    },
+    recover: ({ threadId, turnRequestId }, { experimental_signal }) => recover(threadId, turnRequestId, experimental_signal),
     status: ({ threadId }, { experimental_signal }) => popupStatus(threadId, experimental_signal),
     change: ({ action, threadId }, { experimental_signal }) => change(action, threadId, experimental_signal, true),
   });
@@ -353,6 +405,19 @@ export default function activate(bb: BbPluginApi) {
       status: commandFor("status"),
       pair: commandFor("pair"),
       off: commandFor("off"),
+      recover: cliCommand({
+        summary: "Retry the rejected message, copying Codex history if the session is still locked",
+        positionals: [{ name: "threadId", description: "BB thread to recover" }],
+        async run({ positionals }, { signal }) {
+          if (!positionals.threadId) return { exitCode: 2, stderr: "Pass the BB thread ID." };
+          try {
+            const delivery = await recover(positionals.threadId, undefined, signal);
+            return { exitCode: 0, stdout: delivery === "sent" ? "Retry dispatched." : "BB queued a normal retry. No copy was requested for later sends." };
+          } catch (error) {
+            return { exitCode: 1, stderr: error instanceof Error ? error.message : "Could not retry the message." };
+          }
+        },
+      }),
     },
   }));
 

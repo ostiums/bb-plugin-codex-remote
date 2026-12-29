@@ -13,6 +13,7 @@ import {
   useRpc,
 } from "@get-bb/plugin-sdk/app";
 import { rpc } from "./contract.js";
+import { OutlineButton } from "./components/ui/button.js";
 
 const label = "Codex Remote Control";
 const popupId = "remote-control";
@@ -32,6 +33,55 @@ function isOn(state: State | undefined) {
 function FooterButton() {
   const { scope } = useComposer();
   return scope.kind === "thread" ? <ThreadFooterButton key={scope.threadId} threadId={scope.threadId} /> : null;
+}
+
+function WriterRecovery() {
+  const { scope } = useComposer();
+  return scope.kind === "thread" ? <FailedChat threadId={scope.threadId} /> : null;
+}
+
+function FailedChat({ threadId }: { threadId: string }) {
+  const { thread } = useThread(threadId);
+  if (thread?.providerId !== "codex" || !thread.environmentId || thread.status !== "error") return null;
+  return <WriterActions key={`${threadId}:${thread.updatedAt}`} threadId={threadId} revision={thread.updatedAt} />;
+}
+
+function WriterActions({ threadId, revision }: { threadId: string; revision: number }) {
+  const client = useRpc<typeof rpc>();
+  const { data } = useRpcQuery({ contract: rpc, method: "writerConflict", input: { threadId, revision } });
+  const requestId = data?.turnRequestId;
+  const [pending, setPending] = useState<"retry" | "queued">();
+  const [error, setError] = useState<string>();
+
+  async function retry() {
+    if (!requestId || pending) return;
+    setPending("retry");
+    setError(undefined);
+    const request = { threadId, turnRequestId: requestId };
+    try {
+      const delivery = await client.call("recover", request);
+      if (delivery === "queued") setPending("queued");
+    } catch (reason) {
+      setPending(undefined);
+      setError(reason instanceof Error ? reason.message : "Could not retry this message.");
+    }
+  }
+
+  if (!requestId) return null;
+  return (
+    <div role="status" className="flex flex-wrap items-center gap-2 rounded-lg border border-border px-3 py-2 text-xs">
+      <div className="min-w-0 flex-1 basis-56">
+        <p className="font-medium">Another Codex session has this chat open</p>
+        <p className="text-muted-foreground">Close it and use Resend, or retry here with a copy if it’s still busy. New messages in the copy won’t sync with the original.</p>
+      </div>
+      {pending === "queued" ? <p>BB queued a normal retry. It won’t create a copy.</p> :
+        <OutlineButton disabled={!!pending} onClick={() => void retry()}>
+          <Icon name="Fork" className="size-3.5" />
+          {pending ? "Retrying…" : "Retry with copy if busy"}
+        </OutlineButton>}
+      {error && <p role="alert" className="text-destructive">{error}</p>}
+    </div>
+  );
 }
 
 function ThreadFooterButton({ threadId }: { threadId: string }) {
@@ -295,6 +345,9 @@ export default definePluginApp((app) => {
   app.composer.customize({
     id: popupId,
     scopes: ["thread"],
-    banners: [{ id: "footer-button", chrome: "bare", component: FooterButton }],
+    banners: [
+      { id: "writer-recovery", chrome: "bare", component: WriterRecovery },
+      { id: "footer-button", chrome: "bare", component: FooterButton },
+    ],
   });
 });

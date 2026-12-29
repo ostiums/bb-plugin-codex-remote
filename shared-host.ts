@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
 import WebSocket from "ws";
 import { z } from "zod";
-import { pairing, remoteStatus, type controlAction, type reply, type sharedRoute } from "./contract.js";
+import { pairing, remoteStatus, type controlAction, type reply, type sharedRoute, writerId } from "./contract.js";
 import { existingServerSocket } from "./existing-server.js";
 import { environmentFingerprint, sharedEnvironment } from "./shared-environment.js";
 import { createSharedSessionProtocol, dedicatedNotice } from "./shared-protocol.js";
@@ -21,7 +21,9 @@ const remoteLogFilter = "codex_app_server_transport::transport::remote_control::
 const init = z.object({ userAgent: z.string() });
 type SharedAction = z.infer<typeof controlAction> | "enable";
 type Route = z.infer<typeof sharedRoute>;
-const clientHello = z.object({ threadId: z.string().max(512).optional(), compatible: z.boolean() });
+const clientHello = z.object({
+  threadId: z.string().max(512).optional(), compatible: z.boolean(), recoveryToken: z.uuid().optional(),
+});
 const incoming = z.object({
   id: z.union([z.number(), z.string()]).optional(),
   method: z.string().optional(),
@@ -32,18 +34,40 @@ const writableRootsKey = "sandbox_workspace_write.writable_roots";
 const resumeOptions = z.object({
   cwd: z.string().nullish(),
   approvalPolicy: z.unknown().optional(),
+  permissions: z.string().nullish(),
   approvalsReviewer: z.string().nullish(),
   sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).nullish(),
   config: z.object({ [writableRootsKey]: z.array(z.string()).optional() }).nullish(),
 });
-const resumedScope = resumeOptions.omit({ sandbox: true, config: true }).extend({
+const resumedScope = resumeOptions.omit({ sandbox: true, config: true, permissions: true }).extend({
+  activePermissionProfile: z.object({ id: z.string() }).nullish(),
   sandbox: z.object({ type: z.string(), writableRoots: z.array(z.string()).optional() }).optional(),
 });
 const resumeReply = z.object({
   id: z.union([z.number(), z.string()]),
+  method: z.undefined().optional(),
   result: z.unknown().optional(),
+  error: z.unknown().optional(),
 });
+const resumeSource = z.object({
+  ...resumeOptions.shape,
+  threadId: z.string(),
+  config: z.record(z.string(), z.unknown()).nullish(),
+  baseInstructions: z.string().nullish(),
+  developerInstructions: z.string().nullish(),
+  dynamicTools: z.array(z.unknown()).nullish(),
+  excludeTurns: z.boolean().optional(),
+  model: z.string().nullish(),
+  modelProvider: z.string().nullish(),
+  serviceTier: z.string().nullish(),
+  runtimeWorkspaceRoots: z.array(z.string()).nullish(),
+  useSearchMcp: z.boolean().nullish(),
+  path: z.unknown().optional(),
+  history: z.unknown().optional(),
+});
+const writerConflict = z.object({ code: z.literal([-32600, -32000, -32603]), message: z.string() });
 type ResumeOptions = z.infer<typeof resumeOptions>;
+type PendingResume = { wanted: ResumeOptions; fork?: z.infer<typeof resumeSource> };
 const sandboxTypes = {
   "read-only": "readOnly",
   "workspace-write": "workspaceWrite",
@@ -76,6 +100,7 @@ function scopeMatches(wanted: ResumeOptions, result: unknown) {
   const writableRoots = wanted.config?.[writableRootsKey];
   return (!wanted.cwd || !!actual.cwd && canonicalPath(wanted.cwd) === canonicalPath(actual.cwd))
     && (wanted.approvalPolicy == null || isDeepStrictEqual(wanted.approvalPolicy, actual.approvalPolicy))
+    && (!wanted.permissions || wanted.permissions === actual.activePermissionProfile?.id)
     && (!wanted.approvalsReviewer || wanted.approvalsReviewer === actual.approvalsReviewer)
     && (!wanted.sandbox || sandboxTypes[wanted.sandbox] === actual.sandbox?.type)
     && (!writableRoots || isDeepStrictEqual(canonicalRoots(writableRoots), canonicalRoots(actual.sandbox?.writableRoots ?? [])));
@@ -125,7 +150,10 @@ async function connectNative(nativeSocket: string) {
   }
 }
 
-export async function startSharedServer(directory: string, onClose: () => void, source: GatewaySource) {
+export async function startSharedServer(
+  directory: string, onClose: () => void, source: GatewaySource,
+  claimRecovery: (token: string, threadId: string) => Promise<string | undefined>,
+) {
   const token = randomUUID().replaceAll("-", "");
   const nativeSocket = join(directory, `n-${token}.sock`);
   const clientSocket = join(directory, `s-${token}.sock`);
@@ -199,12 +227,12 @@ export async function startSharedServer(directory: string, onClose: () => void, 
     const lines = createInterface({ input: client });
     lines.once("line", (hello) => {
       try {
-        const { threadId, compatible } = clientHello.parse(JSON.parse(hello));
+        const { threadId, compatible, recoveryToken } = clientHello.parse(JSON.parse(hello));
         if (!compatible || !accepting || closing) {
           if (threadId) recordRoute(threadId, "dedicated");
           client.end("unavailable\n");
         } else {
-          attach(client, lines, threadId);
+          attach(client, lines, threadId, recoveryToken);
         }
       } catch {
         client.destroy();
@@ -220,20 +248,24 @@ export async function startSharedServer(directory: string, onClose: () => void, 
     routes.set(threadId, route);
   }
 
-  function attach(client: Socket, lines: ReturnType<typeof createInterface>, threadId?: string) {
+  function attach(client: Socket, lines: ReturnType<typeof createInterface>, threadId?: string, recoveryToken?: string) {
     clients.add(client);
     client.once("close", () => {
       clients.delete(client);
       if (threadId && routes.get(threadId) === "shared") routes.delete(threadId);
       if (!accepting && !clients.size) close();
     });
-    void connect().then((socket) => {
+    const claim = recoveryToken && threadId ? claimRecovery(recoveryToken, threadId) : undefined;
+    void Promise.resolve(claim).then(async (sourceId) => {
+      if (client.destroyed) return;
+      const socket = await connect();
       if (client.destroyed) {
         socket.terminate();
         return;
       }
       const protocol = createSharedSessionProtocol();
-      const resumes = new Map<number | string, ResumeOptions>();
+      const resumes = new Map<number | string, PendingResume>();
+
       let claimedRoot = false;
       let configured = false;
       let outputBlocked = false;
@@ -276,8 +308,15 @@ export async function startSharedServer(directory: string, onClose: () => void, 
           claimedRoot = true;
           if (threadId) recordRoute(threadId, "shared");
           if (message.method === "thread/resume" && message.id !== undefined) {
+            let fork: PendingResume["fork"];
+            if (sourceId) {
+              const candidate = resumeSource.safeParse(message.params);
+              if (candidate.success && candidate.data.threadId === sourceId &&
+                candidate.data.path == null && candidate.data.history == null) fork = candidate.data;
+              sourceId = undefined;
+            }
             const parsed = resumeOptions.safeParse(message.params);
-            if (parsed.success) resumes.set(message.id, parsed.data);
+            if (parsed.success) resumes.set(message.id, { wanted: parsed.data, fork });
           }
         }
         protocol.sent(line);
@@ -286,11 +325,22 @@ export async function startSharedServer(directory: string, onClose: () => void, 
       socket.on("message", (data) => {
         const wire = data.toString();
         const envelope = resumes.size ? resumeReply.safeParse(JSON.parse(wire)) : undefined;
-        if (envelope?.success && resumes.has(envelope.data.id)) {
-          const { id, result } = envelope.data;
-          const wanted = resumes.get(id);
+        const pending = envelope?.success ? resumes.get(envelope.data.id) : undefined;
+        if (envelope?.success && pending) {
+          const { id, result, error } = envelope.data;
+          const { wanted, fork } = pending;
           resumes.delete(id);
-          if (wanted && result !== undefined && !scopeMatches(wanted, result)) {
+          if (fork && result === undefined) {
+            const conflict = writerConflict.safeParse(error);
+            if (conflict.success && writerId(conflict.data.message) === fork.threadId) {
+              const { path, history, ...params } = fork;
+              resumes.set(id, { wanted });
+              socket.send(JSON.stringify({ id, method: "thread/fork", params: { ...params, deferGoalContinuation: true } }),
+                (sendError) => { if (sendError) client.destroy(); });
+              return;
+            }
+          }
+          if (result !== undefined && !scopeMatches(wanted, result)) {
             if (threadId) recordRoute(threadId, source === "owned" ? "dedicated" : "pending");
             const stopRemote = source === "owned" ? control("off", AbortSignal.timeout(10_000)) : Promise.resolve();
             void stopRemote.then(() => {

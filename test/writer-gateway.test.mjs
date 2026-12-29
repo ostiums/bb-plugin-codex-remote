@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -12,7 +13,7 @@ import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/
 import hostEntry from "../dist/host.js";
 import { environmentFingerprint } from "../shared-environment.ts";
 
-const source = "native-source";
+const source = "01a20000-0000-7000-8000-000000000001";
 const writerError = (threadId = source, message = "an active writer", code = -32600) => ({
   code, message: `thread ${threadId} already has ${message}`,
 });
@@ -55,21 +56,26 @@ async function fixture(t, reply) {
   });
   const { gateway, launcher } = await harness.experimental_call("existingEndpoint", null);
   assert.ok(gateway, "the native fixture must be reachable through the shared gateway");
-  async function connect(forkIfBusy) {
+  async function approve(sourceId, token = randomUUID()) {
+    await harness.experimental_call("approveRecovery", { threadId: "chat", sourceId, token });
+    return token;
+  }
+  async function connect(forkIfBusy, token) {
+    const recoveryToken = token ?? (forkIfBusy && await approve(forkIfBusy));
     const socket = createConnection(gateway.path);
     clients.push(() => socket.destroy());
     await once(socket, "connect");
     const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
-    socket.write(JSON.stringify({ compatible: true, forkIfBusy }) + "\n");
+    socket.write(JSON.stringify({ compatible: true, threadId: "chat", recoveryToken }) + "\n");
     assert.equal((await lines.next()).value, "ready");
     return rpc(socket, lines);
   }
   async function launch({ compatible, flag, args = [] }) {
     await writeFile(join(home, "codex"), '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o700 });
-    const env = { ...process.env, PATH: `${home}:${process.env.PATH}`, HOME: home };
+    const env = { ...process.env, BB_THREAD_ID: "chat", PATH: `${home}:${process.env.PATH}`, HOME: home };
     delete env.CODEX_POOL_AUTH_TOKEN;
     const fingerprint = compatible ? environmentFingerprint(env) : "mismatch";
-    const child = spawn(process.execPath, [launcher, flag, gateway.path, fingerprint, "--fork-if-busy", source, ...args], {
+    const child = spawn(process.execPath, [launcher, flag, gateway.path, fingerprint, "--fork-if-busy", await approve(source), ...args], {
       env, cwd: home, stdio: ["pipe", "pipe", "inherit"],
     });
     const exited = once(child, "close");
@@ -77,7 +83,7 @@ async function fixture(t, reply) {
     const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
     return { ...rpc(child.stdin, lines), lines, exited };
   }
-  return { calls, connect, launch };
+  return { calls, connect, launch, approve };
 }
 
 function rpc(output, lines) {
@@ -138,7 +144,7 @@ test("a first matching resume consumes the opt-in, including a failed fork", { t
   const cases = [
     { source: "other", error: writerError("other") },
     { error: writerError("different") },
-    { error: writerError(source, "an active writer", -32603) },
+    { error: writerError(source, "an active writer", -32601) },
     { error: { code: -32600, message: `unrelated: ${writerError().message}` } },
     { params: { path: "/tmp/resume-by-path.jsonl" }, error: writerError() },
     { params: { history: [] }, error: writerError() },
@@ -155,8 +161,7 @@ test("a first matching resume consumes the opt-in, including a failed fork", { t
     const first = await client.request(id, "thread/resume", { threadId: entry.source ?? source, ...entry.params });
     assert.deepEqual(first, entry.result ? { id, result: entry.result } : { id, error: entry.error });
     assert.deepEqual(await client.request("next", "thread/resume", { threadId: source }), { id: "next", error: writerError() });
-    const expected = id === 0 ? ["thread/resume", "thread/resume", "thread/fork"]
-      : id === cases.length - 1 ? ["thread/resume", "thread/fork", "thread/resume"]
+    const expected = id === cases.length - 1 ? ["thread/resume", "thread/fork", "thread/resume"]
       : ["thread/resume", "thread/resume"];
     assert.deepEqual(calls.slice(before).map(({ method }) => method), expected);
   }
@@ -185,4 +190,37 @@ test("the recovery marker stays out of dedicated launcher arguments", { timeout:
   assert.deepEqual(args, ["app-server", "--listen", "stdio://"]);
   assert.deepEqual(await child.exited, [0, null]);
   assert.deepEqual(calls, []);
+});
+
+test("an unapproved or already used retry token cannot fork on the same thread", async (t) => {
+  const { calls, connect, approve } = await fixture(t, ({ id, method }) => [
+    method === "thread/resume" ? { id, error: writerError(source, "an active writer", -32603) }
+      : { id, result: { thread: { id: "copy" } } },
+  ]);
+  const token = await approve(source);
+  for (const id of [randomUUID(), token, token]) {
+    const client = await connect(undefined, id);
+    await client.request(2, "thread/resume", { threadId: source });
+  }
+  assert.deepEqual(calls.map(c => c.method), ["thread/resume", "thread/resume", "thread/fork", "thread/resume"]);
+});
+
+test("an approval arriving after the first rejection cannot arm a later resume", { timeout: 8000 }, async (t) => {
+  const { calls, connect, approve } = await fixture(t, ({ id }) => [{ id, error: writerError() }]);
+  const token = randomUUID();
+  const client = await connect(undefined, token);
+  await client.request(1, "thread/resume", { threadId: source });
+  await approve(source, token);
+  await client.request(2, "thread/resume", { threadId: source });
+  assert.deepEqual(calls.map(c => c.method), ["thread/resume", "thread/resume"]);
+});
+
+test("recovery refuses a copy created under a different permission profile", async (t) => {
+  const { connect } = await fixture(t, ({ id, method }) => [
+    method === "thread/resume" ? { id, error: writerError() }
+      : { id, result: { thread: { id: "copy" }, activePermissionProfile: { id: "different" } } },
+  ]);
+  const client = await connect(source);
+  const response = await client.request(1, "thread/resume", { threadId: source, permissions: "bb-workspace" });
+  assert.equal(response.error?.code, -32602);
 });

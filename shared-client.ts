@@ -6,7 +6,9 @@ import { disableAutomaticRemoteControl } from "./contract.js";
 import { environmentFingerprint, withSharedShellContext } from "./shared-environment.js";
 import { dedicatedNotice } from "./shared-protocol.js";
 
-export async function connectShared(path: string, fingerprint: string, args: string[], existing = false) {
+export async function connectShared(
+  path: string, fingerprint: string, args: string[], { existing, recoveryToken }: { existing: boolean; recoveryToken?: string },
+) {
   const compatible = !args.length && !process.env.CODEX_POOL_AUTH_TOKEN && (
     environmentFingerprint(process.env) === fingerprint ||
     environmentFingerprint(process.env, true) === fingerprint
@@ -16,7 +18,9 @@ export async function connectShared(path: string, fingerprint: string, args: str
   try {
     socket.setTimeout(3000, () => socket.destroy(new Error("Shared App Server did not accept the connection.")));
     await once(socket, "connect");
-    socket.write(JSON.stringify({ compatible, threadId: process.env.BB_THREAD_ID }) + "\n");
+    socket.write(JSON.stringify({
+      compatible, threadId: process.env.BB_THREAD_ID, recoveryToken: compatible ? recoveryToken : undefined,
+    }) + "\n");
     const [ready] = await Promise.race([
       once(socket, "data"),
       close.then(() => { throw new Error("Shared App Server closed during startup."); }),

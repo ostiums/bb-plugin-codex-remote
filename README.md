@@ -7,7 +7,7 @@ Pair Codex sessions launched by BB with OpenAI's native Remote Control. Use BB 0
 Find **Codex Remote Control** in the BB Community marketplace, or install the tagged release directly.
 
 ```sh
-bb plugin install 'git:https://github.com/ostiums/bb-plugin-codex-remote.git@v0.2.5'
+bb plugin install 'git:https://github.com/ostiums/bb-plugin-codex-remote.git@v0.2.6'
 ```
 
 ## Turn on Remote Control
@@ -39,6 +39,17 @@ The daemon supplies its signed-in account, process configuration, environment, a
 BB attaches through the same user's private Unix socket. The default socket alias is `~/.codex/app-server-control/app-server-control.sock`. Check daemon status in the phone menu or with `bb codex-remote status <thread-id>`. Manage pairing and access in Codex.
 
 If another client holds a chat with older permissions or a different working folder, BB rejects the resume. Close the other client and reopen the chat. Turning off this BB setting stops new BB connections to the daemon. Other clients can continue their sessions.
+
+## Recover a message when another client holds the chat
+
+Codex Desktop can keep a session open even when no answer is running. If BB reports `already has an active writer`, choose how to retry the undelivered message.
+
+- To keep the original session, close the other client and select **Resend**.
+- To keep working in the same BB chat while Desktop stays open, select **Retry with copy if busy** or run `bb codex-remote recover <thread-id>`. BB tries the original session first. If Codex still reports the same writer conflict, the plugin forks its saved history and BB sends the rejected message to the copy.
+
+The original stays in Codex. The two sessions share the working folder, but later messages do not sync. Avoid making simultaneous changes to the same files.
+
+Recovery applies to an immediate retry through a compatible shared App Server or the existing daemon. If BB queues the retry or falls back to a dedicated process, it retries normally. The permission to copy never carries over to another message.
 
 ## Local development
 

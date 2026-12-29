@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-codex-remote",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "type": "module",
   "keywords": [
     "bb-plugin",
@@ -31,7 +31,7 @@
     "screenshots": ["./screenshots/settings.png"]
   },
   "dependencies": {
-    "@get-bb/plugin-sdk": "0.6.255",
+    "@get-bb/plugin-sdk": "0.6.343",
     "ws": "^8.23.1",
     "zod": "^4.6.7"
   },

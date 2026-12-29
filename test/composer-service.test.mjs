@@ -18,6 +18,10 @@ function fixture({ beforeEndpoint, beforeSinglePair, beforeSharedPair, existingU
   activate({
     hosts: { experimental_client: () => ({
       async call(method, input) {
+        if (method === "approveRecovery") {
+          calls.push({ action: method, ...input });
+          return null;
+        }
         if (method === "existingEndpoint") {
           calls.push({ action: method });
           return {
@@ -133,18 +137,23 @@ function writerFailure(retry, overrides = {}) {
 
 test("only the chosen failed retry can fork the locked session on its own thread", async () => {
   const args = async (id) => JSON.parse((await f.env(id)).find((v) => v.name.endsWith("_ARGS")).value);
+  let token;
   const f = fixture({ threads: writerFailure(async (request) => {
     assert.equal(request.turnRequestId, "failed");
     assert.equal(request.threadId, "chat-a");
-    assert.equal((await args("chat-b")).includes(sourceId), false);
-    assert.deepEqual((await args("chat-a")).slice(-2), ["--fork-if-busy", sourceId]);
+    assert.equal((await args("chat-b")).includes("--fork-if-busy"), false);
+    const [flag, nonce] = (await args("chat-a")).slice(-2);
+    assert.equal(flag, "--fork-if-busy");
+    assert.notEqual(nonce, sourceId);
+    token = nonce;
     return { delivery: "sent" };
   }) });
   f.existing(true);
   assert.equal((await f.inspect()).turnRequestId, "failed");
-  assert.equal((await args("chat-a")).includes(sourceId), false);
+  assert.equal((await args("chat-a")).includes("--fork-if-busy"), false);
   await f.recover();
-  assert.equal((await args("chat-a")).includes(sourceId), false);
+  assert.deepEqual(f.calls.at(-1), { action: "approveRecovery", threadId: "chat-a", sourceId, token });
+  assert.equal((await args("chat-a")).includes("--fork-if-busy"), false);
 });
 
 test("stale, accepted, queued and unrelated failures never offer a fork", async () => {
@@ -160,7 +169,8 @@ test("failure to retry leaves no fork permission on future launches", async () =
   const f = fixture({ threads: writerFailure(async () => { throw new Error("cancelled"); }) });
   f.shared(true);
   await assert.rejects(f.recover(), /cancelled/);
-  assert.equal(JSON.stringify(await f.env("chat-a")).includes(sourceId), false);
+  assert.ok(!f.calls.some(c => c.action === "approveRecovery"));
+  assert.equal(JSON.stringify(await f.env("chat-a")).includes("--fork-if-busy"), false);
 });
 
 test("composer and popup status reads share the same Codex request", async () => {
@@ -323,4 +333,17 @@ test("switching to an existing daemon waits for an in-flight legacy BB pairing b
   await env("chat-a");
   assert.ok(calls.some(({ action, token }) => action === "off" && token));
   assert.deepEqual(calls.filter(({ action }) => action === "pair").map(({ action }) => action), ["pair"]);
+});
+
+test("an ordinary same-thread send that wins admission cannot use the recovery approval", async () => {
+  for (const delivery of ["sent", "queued"]) {
+    const f = fixture({ threads: writerFailure(async () => {
+      await f.env("chat-a");
+      if (delivery === "sent") await f.env("chat-a");
+      return { delivery };
+    }) });
+    f.existing(true);
+    await f.recover();
+    assert.ok(!f.calls.some(c => c.action === "approveRecovery"));
+  }
 });
