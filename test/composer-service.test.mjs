@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import activate from "../dist/server.js";
 
-function fixture({ beforeEndpoint, beforeSinglePair, beforeSharedPair, existingUnavailable = false, customLauncher = false } = {}) {
+function fixture({ beforeEndpoint, beforeSinglePair, beforeSharedPair, existingUnavailable = false, customLauncher = false, threads } = {}) {
   const token = "123e4567-e89b-42d3-a456-426614174000";
   const values = new Map([["selected:host-a", { threadId: "chat-a", token }]]);
   const calls = [];
@@ -71,7 +71,7 @@ function fixture({ beforeEndpoint, beforeSinglePair, beforeSharedPair, existingU
       list: (prefix) => [...values.keys()].filter((key) => key.startsWith(prefix)),
     } },
     sdk: {
-      threads: { get: async ({ threadId }) => ({
+      threads: threads ?? { get: async ({ threadId }) => ({
         id: threadId, providerId: "codex", environmentId: "environment-a", archivedAt: null, status: "idle",
       }) },
       environments: { get: async () => ({ hostId: "host-a" }) },
@@ -110,10 +110,58 @@ function fixture({ beforeEndpoint, beforeSinglePair, beforeSharedPair, existingU
       settingChanged({ allCodexChats, useExistingCodexServer }, { allCodexChats, useExistingCodexServer: previous });
     },
     status: (threadId = "chat-a") => methods.status({ threadId }, context),
+    inspect: () => methods.writerConflict({ threadId: "chat-a" }, context),
+    recover: () => methods.recover({ threadId: "chat-a", turnRequestId: "failed" }, context),
     change: (action, threadId = "chat-a") => methods.change({ action, threadId }, context),
     legacy: (command) => cli.run([command, "chat-a"], { signal: context.experimental_signal }),
   };
 }
+
+const sourceId = "01a20000-0000-7000-8000-000000000001";
+
+function writerFailure(retry, overrides = {}) {
+  const { accepted = false, queued = false, requestId = "failed", message = `thread ${sourceId} already has an active writer` } = overrides;
+  return {
+    get: async () => ({
+      providerId: "codex", environmentId: "env", archivedAt: null, status: "error", projectId: null,
+      failedTurn: { turnRequestId: "failed", inputAccepted: accepted, retryQueued: queued },
+    }),
+    events: { list: async () => [{ type: "client/turn/rejected", data: { requestId, message, reason: "command_failed" } }] },
+    retry,
+  };
+}
+
+test("only the chosen failed retry can fork the locked session on its own thread", async () => {
+  const args = async (id) => JSON.parse((await f.env(id)).find((v) => v.name.endsWith("_ARGS")).value);
+  const f = fixture({ threads: writerFailure(async (request) => {
+    assert.equal(request.turnRequestId, "failed");
+    assert.equal(request.threadId, "chat-a");
+    assert.equal((await args("chat-b")).includes(sourceId), false);
+    assert.deepEqual((await args("chat-a")).slice(-2), ["--fork-if-busy", sourceId]);
+    return { delivery: "sent" };
+  }) });
+  f.existing(true);
+  assert.equal((await f.inspect()).turnRequestId, "failed");
+  assert.equal((await args("chat-a")).includes(sourceId), false);
+  await f.recover();
+  assert.equal((await args("chat-a")).includes(sourceId), false);
+});
+
+test("stale, accepted, queued and unrelated failures never offer a fork", async () => {
+  for (const options of [{ accepted: true }, { queued: true }, { requestId: "older" }, { message: "login required" }]) {
+    const f = fixture({ threads: writerFailure(assert.fail, options) });
+    f.existing(true);
+    assert.equal(await f.inspect(), null);
+    await assert.rejects(f.recover());
+  }
+});
+
+test("failure to retry leaves no fork permission on future launches", async () => {
+  const f = fixture({ threads: writerFailure(async () => { throw new Error("cancelled"); }) });
+  f.shared(true);
+  await assert.rejects(f.recover(), /cancelled/);
+  assert.equal(JSON.stringify(await f.env("chat-a")).includes(sourceId), false);
+});
 
 test("composer and popup status reads share the same Codex request", async () => {
   const { status, calls } = fixture();
